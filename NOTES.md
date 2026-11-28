@@ -3036,6 +3036,67 @@ The writes go somewhere that reads back zero, so either:
 The cheapest next test is (2): write `GMU_AO_AHB_FENCE_CTRL = 0` before the TCM
 writes and repeat the pattern test. If the values read back, the fence was the
 blocker and the firmware can finally be loaded for real.
+## 2026-11-29 00:35 - Register writes work; the TCM classification is wrong
+
+### What the register and clock test proved
+
+```
+g7_before = 0
+g7_after  = 0x1234        <- ordinary GMU register writes stick
+cx_gdscr  = 0xF8222000    <- CX domain powered
+cx_ahb    = 0x1           <- AHB clock running (CLK_OFF clear)
+cx_cxo    = 0x1           <- CXO running
+cx_gmu    = 0x4FF1        <- GMU clock running
+```
+
+So the GMU's bus is alive for reads **and** writes, and every clock it needs is on.
+The failure is specific to the TCM windows, whose writes read back as zero.
+
+### The classification mistake found in the vendor's loader
+
+`kgsl_gmu.c` gives the GMU-side addresses of the memories:
+
+```c
+[GMU_ITCM] = { .start = 0x00000000,         .size = SZ_16K },
+[GMU_DTCM] = { .start = SZ_256M + SZ_16K,   .size = SZ_16K },   /* 0x10004000 */
+```
+
+and `load_gmu_fw()` turns a block address into a window offset like this:
+
+```c
+tcm_addr = (blk->addr - md->gmuaddr) / sizeof(uint32_t);
+tcm_addr += (itcm ? A6XX_GMU_CM3_ITCM_START : A6XX_GMU_CM3_DTCM_START);
+gmu_core_blkwrite(device, tcm_addr, fw, blk->size);
+```
+
+**So a block at 0x10004000 belongs to DTCM** - it is written into the DTCM window at
+0x7000, not through the SMMU. Our loader maps it as a memory region instead, because the
+bounds check rejects it (0x8000 bytes would overflow the 16 KB window).
+
+That points at one of two things:
+
+1. The DTCM on this part is larger than 16 KB, so the 0x8000-byte block fits and our
+   bounds check is too strict.
+2. The block genuinely does not fit and the vendor image expects a different arrangement
+   than our blob provides - which would mean the firmware file is not the one this
+   hardware wants.
+
+Either way, the next run should try writing seg3/seg4 into the DTCM window with the
+bounds check relaxed, and see whether FW_INIT changes.
+
+### Status of the whole chain
+
+| Layer | State |
+| --- | --- |
+| GPUCC power and clocks | verified |
+| CX domain | verified powered |
+| RSC ucode | verified by read-back |
+| PDC with real command-DB addresses | verified |
+| GMU registers read and write | verified |
+| SMMU tables, context bank, translation | verified |
+| Memory-region segments mapped | verified |
+| ITCM/DTCM writes | do not read back; reads always return zero |
+| FW_INIT_RESULT | still zero |
 ## apollo port handoff (2026-10-29)
 
 **Hardware:** Redmi K30S Ultra `M2007J3SC`, codename `apollo`, SM8250 (Snapdragon 865),

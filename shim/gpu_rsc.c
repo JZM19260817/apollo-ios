@@ -118,6 +118,7 @@ static void ckpt(const char *s)
 #define GMU_HFI_QTBL_ADDR	0x14614u
 #define GMU_GENERAL_7		0x14730u
 #define GMU_AHB_FENCE_RANGE_0	0x24c44u
+#define GMU_AO_AHB_FENCE_CTRL	0x24c40u
 
 /* a650 chip id 0x6050002, massaged the way mainline does it. */
 #define A650_CHIPID		0x06050200u
@@ -491,21 +492,24 @@ void test_touch(void)
 	 * Is the ITCM window really the core's memory? Halt the core, write a pattern
 	 * and read it back.
 	 */
-	ckpt("tcm-rw");
+	ckpt("regwr");
 	{
-		static const uint32_t offs[4] = {0x3000u, 0x3004u, 0x7000u, 0x7004u};
-		static const char rnames[4][8] = {"i0", "i1", "d0", "d1"};
-		unsigned i;
+		uint32_t before, after;
 
-		wr(GMU, CM3_SYSRESET, 1u);
-		wait_ms(2);
-		for (i = 0; i < 4; i++) {
-			wr(GMU, offs[i], 0x11110000u + i);
-		}
-		for (i = 3; i >= 1; i--) {
-			ckval(rnames[i], rd(GMU, offs[i]));
-		}
-		ckval(rnames[0], rd(GMU, offs[0]));
+		/* Do ordinary GMU register writes stick? */
+		before = rd(GMU, GMU_GENERAL_7);
+		ckval("g7_before", before);
+		wr(GMU, GMU_GENERAL_7, 0x1234u);
+		wait_ms(1);
+		after = rd(GMU, GMU_GENERAL_7);
+		ckval("g7_after", after);
+		wr(GMU, GMU_GENERAL_7, before);
+
+		/* Are the clocks running? CLK_OFF is bit 31. */
+		ckval("cx_gdscr", rd(GPUCC, GPUCC_CX_GDSCR));
+		ckval("cx_ahb", rd(GPUCC, GPUCC_CX_AHB_CBCR));
+		ckval("cx_cxo", rd(GPUCC, GPUCC_CX_CXO_CBCR));
+		ckval("cx_gmu", rd(GPUCC, GPUCC_CX_GMU_CBCR));
 	}
 
 	ckpt("gmu-read");
