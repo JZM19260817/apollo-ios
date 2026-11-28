@@ -454,9 +454,11 @@ void test_touch(void)
 		int ok = !db_find("cx.lvl", &cx) && !db_find("mx.lvl", &mx) &&
 		    !db_find("xo.lvl", &xo);
 
+		ckpt("pdc-1");
 		con_hex2("rpmh", "cx", cx, "mx", mx);
 		con_hex("rpmh xo", xo);
 		load_pdc_ucode(cx, mx, xo, ok);
+		ckpt("pdc-2");
 	}
 
 	/*
@@ -464,31 +466,22 @@ void test_touch(void)
 	 * registers read as a stable non-zero value. Chunks that answer are real
 	 * registers; chunks that read zero everywhere are unimplemented.
 	 */
-	con_str("GPU", "smmu chunk scan");
+	ckpt("cb-write");
 	{
-		unsigned chunk;
+		uint32_t before, after;
 
-		for (chunk = 0; chunk < 64; chunk++) {
-			unsigned off, nz = 0;
-			char name[10] = "sm00";
+		/* CB0 TTBR0 at SMMU base + 0x8000 + 0x20. */
+		before = *(volatile uint32_t *)(0x3da8020ul);
+		ckval("cbttbr_before", before);
 
-			for (off = 0; off < 0x40; off += 4) {
-				uint32_t a = *(volatile uint32_t *)
-				    (0x3da0000ul + chunk * 0x40 + off);
-				uint32_t b = *(volatile uint32_t *)
-				    (0x3da0000ul + chunk * 0x40 + off);
+		*(volatile uint32_t *)(0x3da8020ul) = 0x12345000u;
+		__asm__ volatile("dsb sy" ::: "memory");
+		after = *(volatile uint32_t *)(0x3da8020ul);
+		ckval("cbttbr_after", after);
 
-				if (a != 0 && a == b) {
-					nz++;
-				}
-			}
-			if (nz == 0) {
-				continue;
-			}
-			name[2] = "0123456789abcdef"[chunk >> 4];
-			name[3] = "0123456789abcdef"[chunk & 0xf];
-			ckval(name, nz);
-		}
+		/* Put it back the way it was. */
+		*(volatile uint32_t *)(0x3da8020ul) = before;
+		__asm__ volatile("dsb sy" ::: "memory");
 	}
 
 	ckpt("gmu-read");

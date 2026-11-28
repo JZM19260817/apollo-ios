@@ -2934,6 +2934,57 @@ a guard.
 2. With a context bank programmed and a stage-1 table in RAM (above 0x80000000), map the
    four IOVA ranges the blocks want onto buffers of our own - about 25 pages.
 3. Then the CM3 has its full image and `FW_INIT_RESULT` becomes meaningful.
+## 2026-11-28 23:05 - The SMMU context bank is real and writable
+
+### The test that settled it
+
+The context-bank reads at `0x3da8000 + 0x20` (CB0 TTBR0) always looked like noise, and
+the value drifted from run to run - 0xFE8B5950, then 0xFE8B5F40, then 0xFE8B5940 - which
+is what uninitialised hardware reads like, not a page table.
+
+So instead of reading, **write**:
+
+```
+cbttbr_before = 0xFE8B5940      (different on every run)
+write 0x12345000
+cbttbr_after  = 0x12345000      <- the value reads back
+```
+
+The write lands. **The context bank is real, writable, and simply unprogrammed.** The
+earlier conclusion that "0x8000 is an alias" was wrong.
+
+### Why the scan crashed but individual reads did not
+
+The chunk scan stopped inside the very first 64 bytes, while reading 0x0, 0x4, 0x8, 0xC
+and 0x20 individually all worked. So even inside 0x0-0x40 the block has holes - a scan
+of consecutive registers is not a valid way to map it. Individual, known offsets are
+the only safe approach, and the vendor's table gives exactly those:
+
+```
+0x0 SCTLR   0x8 RESUME   0x20 TTBR0   0x34 CONTEXTIDR
+0x58 FSR    0x60 FAR_0   0x68 FSYNR0  0x6C FSYNR1
+0x618 TLBIALL   0x7F0 TLBSYNC   0x7F4 TLBSTATUS
+```
+
+with the context banks at base + 0x8000 + n * 0x1000.
+
+### What this unlocks
+
+The path to the firmware's memory-region blocks is now clear:
+
+1. Build a stage-1 table in RAM above 0x80000000 (4 KB granule).
+2. Write CB0 TTBR0 with its physical address.
+3. Write TCR (address size, granule), MAIR (normal + device attributes), then SCTLR
+   with the enable bit.
+4. Map the four IOVA ranges the blocks want - 0x10004000, 0x10007fdc, 0x144000,
+   0x157000, 0x60000000 - onto buffers the shim owns. About 25 pages in total.
+5. Copy segments 3-7 in, load the ITCM part as before, start the CM3, and
+   FW_INIT_RESULT finally becomes meaningful.
+
+### Also confirmed this run
+
+The whole sequence completed end to end for the first time in a while - the log ends
+with the SPMI scan, not a crash - so the PDC fix and the load path are both stable.
 ## apollo port handoff (2026-10-29)
 
 **Hardware:** Redmi K30S Ultra `M2007J3SC`, codename `apollo`, SM8250 (Snapdragon 865),
