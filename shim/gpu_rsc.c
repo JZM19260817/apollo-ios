@@ -14,6 +14,7 @@
 #include "console.h"
 #include "rpmh.h"
 #include "gmu_fw_array.h"
+#include "smmu.h"
 
 /* The shim's log writer: used here as a crash checkpoint in the cache partition. */
 int ufs_write_log(const void *buf, unsigned len);
@@ -108,6 +109,19 @@ static void ckpt(const char *s)
 #define REG_CP_ALWAYS_ON_COUNTER 0x0980u
 
 /* GMU */
+/* Offsets from a6xx_gmu.xml.h, word indices times four like the CM3 registers. */
+#define GMU_CX_FAL_INTF		0x143c0u
+#define GMU_CX_FALNEXT_INTF	0x143c4u
+#define GMU_PWR_COL_CP_MSG	0x14400u
+#define GMU_HFI_SFR_ADDR	0x14608u
+#define GMU_HFI_QTBL_INFO	0x14610u
+#define GMU_HFI_QTBL_ADDR	0x14614u
+#define GMU_GENERAL_7		0x14730u
+#define GMU_AHB_FENCE_RANGE_0	0x24c44u
+
+/* a650 chip id 0x6050002, massaged the way mainline does it. */
+#define A650_CHIPID		0x06050200u
+
 #define GMU_CM3_CFG		0x140b4u
 #define CM3_ITCM		0x3000u
 #define CM3_DTCM		0x7000u
@@ -426,7 +440,10 @@ void test_touch(void)
 	/* Power first: an access to an unpowered block hangs the interconnect. */
 	ckpt("power");
 	power_up();
-	con_hex("gx gdsc", rd(GPUCC, GPUCC_GX_GDSCR));
+	con_hex2("cx gdsc", "stat", rd(GPUCC, GPUCC_CX_GDSCR), "hw",
+	    rd(GPUCC, GPUCC_CX_GDS_HW_CTRL));
+	con_hex2("gx gdsc", "stat", rd(GPUCC, GPUCC_GX_GDSCR), "bcr",
+	    rd(GPUCC, GPUCC_GX_BCR));
 
 	ckpt("rscc-read");
 	{
@@ -466,22 +483,29 @@ void test_touch(void)
 	 * registers read as a stable non-zero value. Chunks that answer are real
 	 * registers; chunks that read zero everywhere are unimplemented.
 	 */
-	ckpt("cb-write");
+	/* Program the SMMU so the memory-region blocks have somewhere to go. */
+	ckpt("smmu-setup");
+	con_hex("smmu on", (uint32_t)smmu_setup());
+
+	/*
+	 * Is the ITCM window really the core's memory? Halt the core, write a pattern
+	 * and read it back.
+	 */
+	ckpt("tcm-rw");
 	{
-		uint32_t before, after;
+		static const uint32_t offs[4] = {0x3000u, 0x3004u, 0x7000u, 0x7004u};
+		static const char rnames[4][8] = {"i0", "i1", "d0", "d1"};
+		unsigned i;
 
-		/* CB0 TTBR0 at SMMU base + 0x8000 + 0x20. */
-		before = *(volatile uint32_t *)(0x3da8020ul);
-		ckval("cbttbr_before", before);
-
-		*(volatile uint32_t *)(0x3da8020ul) = 0x12345000u;
-		__asm__ volatile("dsb sy" ::: "memory");
-		after = *(volatile uint32_t *)(0x3da8020ul);
-		ckval("cbttbr_after", after);
-
-		/* Put it back the way it was. */
-		*(volatile uint32_t *)(0x3da8020ul) = before;
-		__asm__ volatile("dsb sy" ::: "memory");
+		wr(GMU, CM3_SYSRESET, 1u);
+		wait_ms(2);
+		for (i = 0; i < 4; i++) {
+			wr(GMU, offs[i], 0x11110000u + i);
+		}
+		for (i = 3; i >= 1; i--) {
+			ckval(rnames[i], rd(GMU, offs[i]));
+		}
+		ckval(rnames[0], rd(GMU, offs[0]));
 	}
 
 	ckpt("gmu-read");
@@ -547,17 +571,66 @@ void test_touch(void)
 					    fw32(data + k));
 				}
 			} else {
-				con_hex2("skip", "dest", dests[i], "size",
+				void *dst = smmu_map_range(dests[i], sizes[i]);
+
+				con_hex2("map", "dest", dests[i], "size",
 				    sizes[i]);
+				if (dst) {
+					for (k = 0; k < sizes[i]; k++) {
+						((uint8_t *)dst)[k] = gmu_fw[data + k];
+					}
+					con_hex("mapped at", (uint64_t)(uintptr_t)dst);
+				} else {
+					con_str("map", "no room");
+				}
 			}
 			data += (sizes[i] + 3u) & ~3u;
 		}
 		con_hex("fw end", data);
 	}
 
+	/* HFI queue table and log region, both in the GMU's address space. */
+	ckpt("hfi");
+	{
+		void *qtbl = smmu_map_range(0x00a00000u, 0x1000u);
+		void *log = smmu_map_range(0x00b00000u, 0x4000u);
+		unsigned k;
+
+		if (qtbl) {
+			for (k = 0; k < 0x1000u; k++) {
+				((uint8_t *)qtbl)[k] = 0;
+			}
+		}
+		if (log) {
+			for (k = 0; k < 0x4000u; k++) {
+				((uint8_t *)log)[k] = 0;
+			}
+		}
+
+		/* a650 needs both fence-interface enables before the core runs. */
+		wr(GMU, GMU_CX_FAL_INTF, 1u);
+		wr(GMU, GMU_CX_FALNEXT_INTF, 1u);
+
+		/* Register retention. */
+		wr(GMU, GMU_GENERAL_7, 1u);
+
+		wr(GMU, CM3_FW_INIT, 0u);
+		wr(GMU, CM3_BOOT_CONFIG, 0x02u);
+		wr(GMU, GMU_HFI_QTBL_ADDR, 0x00a00000u);
+		wr(GMU, GMU_HFI_QTBL_INFO, 1u);
+		wr(GMU, GMU_AHB_FENCE_RANGE_0,
+		    (1u << 31) | (0xau << 18) | 0xa0u);
+		wr(GMU, GMU_CM3_CFG, 0x4052u);
+		wr(GMU, GMU_HFI_SFR_ADDR, A650_CHIPID);
+		if (log) {
+			wr(GMU, GMU_PWR_COL_CP_MSG,
+			    0x00b00000u | (0x4000u / 4096u - 1u));
+		}
+		con_hex2("hfi", "qd", 0x00a00000u, "sfr", A650_CHIPID);
+	}
+
 	/* Start the CM3 and watch the init result. */
 	ckpt("cm3-start");
-	wr(GMU, CM3_BOOT_CONFIG, 0x02u);
 	wr(GMU, CM3_SYSRESET, 1u);
 	wait_ms(1);
 	wr(GMU, CM3_SYSRESET, 0u);

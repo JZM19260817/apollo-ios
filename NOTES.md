@@ -2985,6 +2985,57 @@ The path to the firmware's memory-region blocks is now clear:
 
 The whole sequence completed end to end for the first time in a while - the log ends
 with the SPMI scan, not a crash - so the PDC fix and the load path are both stable.
+## 2026-11-29 00:25 - The TCM writes never land
+
+### The measurement that changes the picture
+
+Earlier runs "loaded" the ITCM segments because the writes completed without hanging.
+That was the wrong conclusion. Writing distinct patterns and reading them back with the
+core held in reset:
+
+```
+write 0x3000 = 0x11110000   read back 0
+write 0x3004 = 0x11110001   read back 0
+write 0x7000 = 0x11110002   read back 0
+write 0x7004 = 0x11110003   read back 0
+```
+
+An earlier single-word test read back `0xE4FE9ADA` instead of `0xA5A5A5A5`, so the
+window is not even stable: it answers something, but it is not the core's memory.
+
+**So the ITCM has never been loaded.** The CM3 starts with nothing to execute, which
+explains why `FW_INIT_RESULT` stays zero no matter how complete the start sequence is.
+
+### What is solid and what is not
+
+| Claim | Status |
+| --- | --- |
+| CX domain powered (GDSCR 0xF8222000, bit 31 set) | verified |
+| GMU registers answer (CM3_CFG reads 0x4052) | verified |
+| SMMU context bank writable, translation enabled | verified |
+| All eight firmware segments mapped into the SMMU's address space | verified |
+| HFI table and chip id programmed | verified |
+| **ITCM/DTCM windows writable** | **false** - writes are discarded |
+| **Firmware actually loaded into the CM3** | **never happened** |
+
+### Where to look next
+
+The writes go somewhere that reads back zero, so either:
+
+1. The window addresses are wrong for this part - the 0x3000/0x7000 pair comes from
+   `GMU_WORD(0x0c00)` / `GMU_WORD(0x1c00)`, and the whole block between 0x1000 and
+   0x13fff behaves oddly (reads hang while the core runs, return zeros when it is
+   halted). That looks like an AHB window that is not connected to the TCM at all.
+2. The TCM is behind the **AHB fence**: mainline writes
+   `REG_A6XX_GMU_AO_AHB_FENCE_CTRL` (word 0x9310, so 0x24c40) into "allow" mode as part
+   of the start sequence. If the fence blocks TCM access, no write lands until it is
+   opened.
+3. The GMU expects its firmware somewhere else entirely - the vendor's own loader goes
+   through `gmu_core` helpers whose implementation has not been read yet.
+
+The cheapest next test is (2): write `GMU_AO_AHB_FENCE_CTRL = 0` before the TCM
+writes and repeat the pattern test. If the values read back, the fence was the
+blocker and the firmware can finally be loaded for real.
 ## apollo port handoff (2026-10-29)
 
 **Hardware:** Redmi K30S Ultra `M2007J3SC`, codename `apollo`, SM8250 (Snapdragon 865),
