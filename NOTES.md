@@ -3097,6 +3097,52 @@ bounds check relaxed, and see whether FW_INIT changes.
 | Memory-region segments mapped | verified |
 | ITCM/DTCM writes | do not read back; reads always return zero |
 | FW_INIT_RESULT | still zero |
+## 2026-11-29 00:45 - The DTCM is 16 KB; segment 3 does not fit it
+
+### The experiment
+
+Widening the DTCM bound from 16 KB to 32 KB and letting segments 3 and 4 go into the
+DTCM window (0x7000) hangs the phone during the write, so **the window really is
+16 KB** - the a630 reference was right and the 32 KB idea was wrong.
+
+That leaves segment 3 (0x8000 bytes at 0x10004000, so 0x10004000-0x1000c000) with
+nowhere to go:
+
+- it starts exactly at the DTCM base, but is twice the window;
+- it is far outside the icache range mainline uses (0x4000-0xffc000);
+- and the vendor's own map has the same 16 KB DTCM, so even the vendor driver could not
+  place it there.
+
+**Conclusion: this firmware image does not fit this hardware's GMU.** Either it is for a
+different GMU revision, or it is not the image this device runs.
+
+### What that means
+
+Right now `a650_gmu.bin` comes from the vendor firmware dump we collected earlier. The
+next step is not more shim work but **getting the image the phone actually uses**:
+extract it from the device's own vendor partition and compare. If it differs, the whole
+TCM story may resolve at once.
+
+Alternatively, check the GMU version registers: mainline reads the version words from
+DTCM (0x1c00 + 0xff8) after a successful load, but the *expected* GMU revision for this
+SoC is in the a6xx tables - comparing them would say whether the blob matches the
+hardware generation.
+
+### Session status
+
+Every layer is verified except the one that matters:
+
+| Layer | State |
+| --- | --- |
+| power, clocks, CX domain | verified |
+| GMU register read and write | verified |
+| RSC, PDC, command DB | verified |
+| SMMU tables, context bank, translation | verified |
+| memory-region mapping for five segments | verified |
+| ITCM writes | read back as zero |
+| DTCM writes | 16 KB window confirmed by the hang |
+| segment 3 placement | impossible with this blob |
+| FW_INIT_RESULT | zero |
 ## apollo port handoff (2026-10-29)
 
 **Hardware:** Redmi K30S Ultra `M2007J3SC`, codename `apollo`, SM8250 (Snapdragon 865),
