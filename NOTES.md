@@ -3200,6 +3200,74 @@ carries and compare:
 The GMU version words mainline reads from DTCM (`0x1c00 + 0xff8`) tell the firmware
 generation - comparing the expected value for an a650 with the blob's would confirm the
 mismatch without needing the device's copy.
+## 2026-12-04 01:05 - Session: hunting the device's own GPU firmware
+
+### Why this hunt
+
+The GPU work had reached a wall: every layer is verified working (GPUCC power, CX domain,
+all clocks, GMU register reads and writes, RSC, PDC with real command-DB addresses, SMMU
+stage-1 tables with a programmed context bank, five memory regions mapped), yet
+`FW_INIT_RESULT` stays zero because **the firmware blob we load does not fit the
+hardware**: its segment 3 is 0x8000 bytes at 0x10004000, while the DTCM window measured
+on the phone is 16 KB (0x7000-0xafff). So the blob cannot be the image this GMU runs.
+
+The next step was therefore to get the phone's own `a650_gmu.bin` and compare.
+
+### What was tried, in order
+
+1. **Looked at the vendor filesystem** - not mounted in recovery, and the dynamic
+   partitions are not mapped there either.
+2. **Dumped `imagefv`** (1 MB) - it holds Xiaomi's attestation certificates, not firmware.
+3. **Scanned `super` for the blob's signature** - the signature is the fourth block-table
+   entry `{1, 0x8000, 0x10004000, 0}`, distinctive enough to search for. The first
+   version scanned 8.7 GB at ~13 MB/s, far too slow, and was interrupted.
+4. **Parsed the GPT in the shim** - found `super` at first_lba 0x9E000, last 0x2BDFFFF,
+   matching the boot-time GPT dump.
+5. **Tried the lp_metadata** to find `vendor` and scan only that - the header magic did
+   not match at `super + 1`, and reading the value back showed `no lp hdr 00000000
+   00000000`: the block at the computed offset is zeros.
+
+### What is now known about the storage path
+
+- `ufs_read(1, ...)` returns `"EFI "` and `ufs_read(2, ...)` returns GPT entries, so the
+  shim's read path works. Reading block 2 and getting entries means the unit is most
+  likely **512-byte sectors** rather than the 4 KB blocks assumed (the GPT header is at
+  sector 1 and entries at sector 2 in 512-byte units; in 4 KB units they would be inside
+  block 0).
+- Even so, reading sector 0x9E000 - where both the shim's own GPT dump and the shim's GPT
+  parse place `super` - returns zeros.
+
+That contradiction is the open question: either the GPT numbers need a different
+conversion, or reads that far out are not returning what we think.
+
+### Where the GPU work stands after this
+
+| Layer | State |
+| --- | --- |
+| GPUCC power, CX domain, clocks | verified |
+| GMU register reads and writes | verified |
+| RSC ucode, PDC sequencing, command DB | verified |
+| SMMU stage-1 tables, context bank, translation | verified |
+| TCM windows | 16 KB each, writable at 0x3000 and 0x7000 |
+| Firmware blob | **does not fit this hardware** (segment 3 is twice the DTCM) |
+| FW_INIT_RESULT | zero |
+
+### Next session, two options
+
+1. **Settle the storage units**: read the GPT header's own fields (partition entry LBA,
+   which is absolute) and compare against what we compute; or read a known landmark
+   (e.g. the `boot` partition's first bytes, which are "ANDROID!") at the address the GPT
+   gives and see which conversion reproduces it. That settles the conversion with one
+   run and then the vendor extent can be found properly.
+2. **Or bypass the question**: boot the backed-up Android boot image and copy
+   `/vendor/firmware_mnt/image/a650_gmu.bin` out over adb - the Android system is intact
+   (only boot and userdata were changed for iOS), so it should boot.
+
+### Note for whoever continues
+
+The shim's checkpoints and reports proved the best debugging tool of the whole project:
+every probe writes its step (and now its values) to the cache partition, so a hang or a
+halt costs one recovery boot instead of a photo of the screen. Keep doing that.
 ## apollo port handoff (2026-10-29)
 
 **Hardware:** Redmi K30S Ultra `M2007J3SC`, codename `apollo`, SM8250 (Snapdragon 865),
