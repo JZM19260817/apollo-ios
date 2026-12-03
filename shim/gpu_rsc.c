@@ -492,24 +492,21 @@ void test_touch(void)
 	 * Is the ITCM window really the core's memory? Halt the core, write a pattern
 	 * and read it back.
 	 */
-	ckpt("regwr");
+	ckpt("tcm-bounds");
 	{
-		uint32_t before, after;
+		static const uint32_t offs[8] = {0x7000u, 0x8000u, 0x9000u, 0xa000u,
+		    0xb000u, 0xc000u, 0xd000u, 0x10000u};
+		static const char names[8][8] = {"t7", "t8", "t9", "ta",
+		    "tb", "tc", "td", "t10"};
+		unsigned i;
 
-		/* Do ordinary GMU register writes stick? */
-		before = rd(GMU, GMU_GENERAL_7);
-		ckval("g7_before", before);
-		wr(GMU, GMU_GENERAL_7, 0x1234u);
-		wait_ms(1);
-		after = rd(GMU, GMU_GENERAL_7);
-		ckval("g7_after", after);
-		wr(GMU, GMU_GENERAL_7, before);
-
-		/* Are the clocks running? CLK_OFF is bit 31. */
-		ckval("cx_gdscr", rd(GPUCC, GPUCC_CX_GDSCR));
-		ckval("cx_ahb", rd(GPUCC, GPUCC_CX_AHB_CBCR));
-		ckval("cx_cxo", rd(GPUCC, GPUCC_CX_CXO_CBCR));
-		ckval("cx_gmu", rd(GPUCC, GPUCC_CX_GMU_CBCR));
+		wr(GMU, CM3_SYSRESET, 1u);
+		wait_ms(2);
+		for (i = 0; i < 8; i++) {
+			ckpt(names[i]);
+			wr(GMU, offs[i], 0x11110000u + i);
+			wr(GMU, offs[i] + 4u, 0x22220000u + i);
+		}
 	}
 
 	ckpt("gmu-read");

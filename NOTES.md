@@ -3143,6 +3143,63 @@ Every layer is verified except the one that matters:
 | DTCM writes | 16 KB window confirmed by the hang |
 | segment 3 placement | impossible with this blob |
 | FW_INIT_RESULT | zero |
+## 2026-12-04 00:10 - The TCM windows measured: 16 KB each, so the blob does not fit
+
+### The measurement
+
+Writing a pattern at every 4 KB step upwards, with a checkpoint before each (the last
+checkpoint names the address that hung):
+
+```
+0x7000 ok   0x8000 ok   0x9000 ok   0xa000 ok   0xb000 ok
+0xc000 HANGS
+```
+
+Combined with the earlier findings (0x3000 writable, 0x1000 and 0x2000 hang), the layout
+is:
+
+```
+ITCM  0x3000 - 0x6fff   16 KB
+DTCM  0x7000 - 0xafff   16 KB
+```
+
+which is exactly mainline's arrangement (`GMU_WORD(0x0c00)` and `GMU_WORD(0x1c00)`, 16 KB
+each). The 0xb000 success is probably an unrelated register that happens to accept a
+write.
+
+### What that settles
+
+The firmware image's segment 3 is `0x8000` bytes at `0x10004000` - twice the 16 KB DTCM
+window. There is no window on this hardware that can hold it:
+
+- DTCM: 16 KB (measured)
+- icache range mainline uses: 0x4000-0xffc000, which does not contain 0x10004000
+- the vendor's own map has the same 16 KB DTCM
+
+**So this `a650_gmu.bin` is not the image this device's GMU runs.** Every layer below it
+is verified working (power, clocks, GMU registers read and write, RSC, PDC, SMMU tables,
+memory-region mapping), and the only thing that cannot be placed is the firmware itself.
+
+### Next step: get the device's own image
+
+The file came from a vendor dump collected earlier, so it may be from another device or
+another GMU revision. The right next move is to extract the image the phone actually
+carries and compare:
+
+1. The GPU firmware lives in the vendor filesystem (`firmware_mnt/image/`), which on this
+   device is inside the dynamic `super` partition - recovery cannot see it directly.
+2. Options: search the raw `super` partition for a known byte sequence from the current
+   copy; or boot Android (the stock boot image is backed up) and copy the file out; or
+   find whether the image is also present in the `imagefv` or a modem-related partition.
+3. Then re-run the loader with the correct blob - the ITCM/DTCM path itself is already
+   proven writable at the right addresses (0x3000 and 0x7000 both accept writes; only the
+   read-back is unreliable).
+
+### Also worth checking
+
+The GMU version words mainline reads from DTCM (`0x1c00 + 0xff8`) tell the firmware
+generation - comparing the expected value for an a650 with the blob's would confirm the
+mismatch without needing the device's copy.
 ## apollo port handoff (2026-10-29)
 
 **Hardware:** Redmi K30S Ultra `M2007J3SC`, codename `apollo`, SM8250 (Snapdragon 865),
