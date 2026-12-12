@@ -122,9 +122,73 @@ test_touch(void)
 		}
 	}
 
+	/* Dump every name found, so the real spelling is visible. */
+	{
+		static char names[512];
+		unsigned n = 0, blk_no;
+
+		for (blk_no = 0; blk_no < 4 && n < 480; blk_no++) {
+			const uint8_t *e;
+			unsigned i;
+
+			if (ufs_read(2u + blk_no, 1u, blk) != 0) {
+				break;
+			}
+			e = blk;
+			for (i = 0; i < 32 && n < 480; i++, e += 128) {
+				unsigned j;
+
+				if (e[0] == 0 && e[1] == 0) {
+					continue;
+				}
+				for (j = 0; j < 12 && e[56 + j * 2]; j++) {
+					names[n++] = (char)e[56 + j * 2];
+				}
+				names[n++] = ' ';
+			}
+		}
+		names[n++] = '\n';
+		(void)ufs_write_log(names, n);
+	}
+
 	con_hex2("gpt", "boot", boot_lba, "super", super_lba);
 	if (!boot_lba) {
-		report("boot not in gpt", boot_lba, super_lba, 0);
+			{
+		static char names[1024];
+		unsigned n = 0, blk_no;
+
+		for (blk_no = 0; blk_no < 6 && n < 960; blk_no++) {
+			const uint8_t *e;
+			unsigned i;
+
+			if (ufs_read(2u + blk_no, 1u, blk) != 0) {
+				break;
+			}
+			e = blk;
+			for (i = 0; i < 32 && n < 960; i++, e += 128) {
+				unsigned j;
+
+				if (e[0] == 0 && e[1] == 0) {
+					continue;
+				}
+				for (j = 0; j < 16 && e[56 + j * 2]; j++) {
+					names[n++] = (char)e[56 + j * 2];
+				}
+				names[n++] = ' ';
+			}
+		}
+		names[n++] = '\n';
+		(void)ufs_write_log(names, n);
+		con_str("GPU", "names dumped");
+		{
+			register uint64_t x0 __asm__("x0") = 0x84000009ull;
+
+			__asm__ volatile("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
+		}
+		for (;;) {
+			__asm__ volatile("wfi");
+		}
+	}
 	}
 
 	/* As a 4 KB block number... */

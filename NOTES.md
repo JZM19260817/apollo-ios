@@ -3268,6 +3268,64 @@ conversion, or reads that far out are not returning what we think.
 The shim's checkpoints and reports proved the best debugging tool of the whole project:
 every probe writes its step (and now its values) to the cache partition, so a hang or a
 halt costs one recovery boot instead of a photo of the screen. Keep doing that.
+## 2026-12-13 01:15 - Storage addressing: the GPT we read has no `boot`
+
+### The data
+
+Reading the GPT entries (6 blocks from block 2) and dumping every partitioned entry's
+name gives 41 names:
+
+```
+switch ssd dbg bk01 bk02 bk03 bk04 keystore frp bk05 misc bk06 logfs bk07 oops
+devinfo oem_misc1 metadata bk08 splash bk09 persist persistbak logdump rawdump
+minidump mtdblk recovery cache exaid cust super bk010 userdata
+```
+
+These are real partitions (persist, cache, super, userdata, recovery all match), and
+`super` is found at LBA 0x9e000 by the same parser, yet:
+
+- **`boot` is not in the list**, although `fastboot flash boot` works and
+  `/dev/block/by-name/boot` exists in recovery;
+- the list is 41 names where recovery's own `by-name` directory has around 90.
+
+So the table we are reading is real but **not the one that names every partition** - most
+likely the primary GPT is not at 4 KB block 2 as assumed, and what we read is a secondary
+or truncated view that happens to contain the names above.
+
+### What this means for the firmware hunt
+
+The route through the storage metadata has cost several cycles and is still not settled.
+The direct alternative is better:
+
+**Boot Android and copy the file out.** The Android system lives in `super` and was never
+modified - only `boot` (now the shim) and `userdata` (now the iOS root) were touched. So
+flashing `work/boot/boot-backup.img` should boot the original Android, and then
+`adb pull /vendor/firmware_mnt/image/a650_gmu.bin` ends the hunt in one step. If Android
+refuses to boot because of the foreign userdata, the file can still be pulled from
+recovery with `adb shell` once `vendor` is mountable there.
+
+### Session summary
+
+| Attempt | Outcome |
+| --- | --- |
+| vendor filesystem from recovery | not mounted, dynamic partitions unmapped |
+| `imagefv` dump | Xiaomi attestation certificates, no firmware |
+| scan all of `super` | too slow (13 MB/s), interrupted |
+| GPT parse | finds `super` at 0x9e000, finds no `boot` - table is incomplete |
+| lp_metadata at super+1 | no header (zeros at that offset) |
+| boot landmark for unit test | inconclusive, `boot` not in the parsed table |
+
+### Tools left behind
+
+- `shim/gmu_find.c`: GPT parse, landmark reader, report-through-cache, PSCI reset.
+- Every exit writes its reason and values to the cache partition and then resets, so a
+  run never leaves the phone halted.
+- `/root/build-gmufind.sh` builds it; the image is `work/boot/shim-gmufw.img`.
+
+### Next
+
+Flash `boot-backup.img`, let Android boot, pull the firmware. That is now the shortest
+path by a wide margin.
 ## apollo port handoff (2026-10-29)
 
 **Hardware:** Redmi K30S Ultra `M2007J3SC`, codename `apollo`, SM8250 (Snapdragon 865),
