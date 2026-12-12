@@ -3381,6 +3381,51 @@ layer is verified:
 - `ufs_read` addresses LUN 0 in 4 KB blocks (the log writer uses block 0x2e000 for cache
   and works), and block 1 holds a valid GPT header ("EFI PART").
 - To reach partitions on other LUNs, the shim's UFS layer needs a LUN parameter.
+## 2026-12-13 02:40 - The lp chain is solved; vendor is located
+
+### The full chain, verified on the phone
+
+```
+GPT header (block 1)         "EFI PART", describes its own table (64 entries, 128 bytes)
+  └─ entry "super"           first_lba 0x9e000
+      └─ geometry            at super + 1 block (super + 0 is zero), magic 0x616c4467
+          └─ metadata header found by scanning super+2..super+17 for 0x414c5030
+              └─ partition table: system vendor product odm system_ext
+                  └─ vendor extent: lba 0x444ba, 0x2c2d4 blocks (about 728 MB)
+```
+
+Two details cost most of the time:
+
+- **The geometry is at super + 1 block, not super + 0.** super's first block reads as
+  all zeros; the geometry magic 0x616c4467 with struct_size 0x34 appears one block later.
+- **The extent struct is packed**: num_sectors (u64) at 0, target_type (u32) at 8,
+  target_data (u64) at **12**, target_source at 20. Using 8 for target_data gives the
+  wrong physical offset, which is why the vendor lookup kept failing even after the name
+  matched.
+
+Also settled: `ufs_read` addresses the same 4 KB blocks as the GPT's first_lba values
+(the log writer puts cache at 0x2e000 and Android reads it from by-name/cache, and the
+GPT says the same for that partition), and `boot` is simply not on LUN 0 - the partitions
+are split across the six UFS LUNs, which is why by-name has ~90 names and LUN 0's table
+has 41.
+
+### Where the scan stands
+
+`vendor ext` is written to the cache before scanning starts, and progress is noted every
+256 MB. The last run only got as far as writing the extent, so the first read inside the
+scan is where it stopped - the next run should log every read failure and the first chunk
+so that point is visible.
+
+### What comes next
+
+1. Fix the scan loop's first read (log the failure instead of stalling silently).
+2. On success it writes 64 KB of the found firmware to the cache; pulling that out and
+   comparing with our `a650_gmu.bin` settles whether the blob is the problem.
+3. If it matches, the firmware hypothesis is dead and the GMU issue lies elsewhere; if it
+   differs, use the device's copy to load the CM3 properly.
+
+Everything else on the GPU track remains verified and unchanged: power, clocks, GMU
+registers, RSC, PDC, SMMU tables and the 16 KB TCM windows.
 ## apollo port handoff (2026-10-29)
 
 **Hardware:** Redmi K30S Ultra `M2007J3SC`, codename `apollo`, SM8250 (Snapdragon 865),
