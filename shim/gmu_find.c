@@ -248,15 +248,22 @@ test_touch(void)
 		};
 		uint32_t b;
 
-		for (b = 0; b + 16u <= vend_blocks; b += 16u) {
+		/* Probe the first chunk on its own, so a failure names the address. */
+		note("first read", vend_lba, 0, 0);
+		if (ufs_read(vend_lba, 16u, blk) != 0) {
+			report("first read fail", vend_lba, 0, 0);
+		}
+		note("first ok", *(uint32_t *)blk, *(uint32_t *)(blk + 4), 0);
+
+		for (b = 16u; b + 16u <= vend_blocks; b += 16u) {
 			uint32_t k;
 
+			if ((b & 0x3fffu) == 0) {
+				note("scan MB", b * 4u / 1024u, 0, 0);
+			}
 			if (ufs_read(vend_lba + b, 16u, blk) != 0) {
 				note("read fail at", b, 0, 0);
 				break;
-			}
-			if ((b & 0x3fffu) == 0) {
-				note("scan MB", b * 4u / 1024u, 0, 0);
 			}
 			for (k = 0; k + sizeof(sig) <= sizeof(blk); k += 4) {
 				unsigned q;
