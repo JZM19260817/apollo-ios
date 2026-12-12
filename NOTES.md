@@ -3326,6 +3326,61 @@ recovery with `adb shell` once `vendor` is mountable there.
 
 Flash `boot-backup.img`, let Android boot, pull the firmware. That is now the shortest
 path by a wide margin.
+## 2026-12-13 01:45 - The partitions are split across UFS LUNs
+
+### The finding
+
+Reading the GPT through its own header fields (partition_entry_lba 0x48, count 0x50,
+entry_size 0x54 - 64 entries of 128 bytes) gives 41 named partitions:
+
+```
+switch ssd dbg bk01 bk02 bk03 bk04 keystore frp bk05 misc bk06 logfs bk07 oops
+devinfo oem_misc1 metadata bk08 splash bk09 persist persistbak logdump rawdump
+minidump mtdblk recovery cache exaid cust super bk010 userdata
+```
+
+The phone's `by-name` directory, however, lists around 90 - including `boot`, `abl`,
+`aop`, `xbl`, `modem`, `dsp`, `imagefv`, `tz` - **none of which appear in this GPT**.
+
+The device exposes six UFS LUNs (`sda`..`sdf`), so the partitions are split across LUNs.
+The shim's `ufs_read` talks to LUN 0, whose table holds only the partitions above. That
+is why `boot` was never found: it is not on this LUN.
+
+### Why this matters for the firmware hunt
+
+`super` *is* on LUN 0 (found at 0x9e000), so the firmware is reachable in principle - but
+the lp_metadata header was still missing at `super + 1`, which now looks like a separate
+problem rather than an addressing one. Two things to check next:
+
+1. Read `super`'s first block through the corrected LBA and report the raw words - if they
+   are not zeros, the geometry is there and only the metadata offset is wrong.
+2. Or skip metadata entirely: scan the LUN 0 range belonging to `super` for the firmware
+   signature (block-table entry `{1, 0x8000, 0x10004000, 0}`). It is slow (13 MB/s) but it
+   does not depend on parsing anything.
+
+### Session summary
+
+The GPU track remains blocked on one thing only: **the firmware image does not match the
+hardware** (segment 3 is 0x8000 bytes against a measured 16 KB DTCM window). Every other
+layer is verified:
+
+| Layer | Evidence |
+| --- | --- |
+| GPUCC power, CX domain | GDSCR 0xF8222000 |
+| Clocks | AHB/CXO/GMU CBCRs enabled |
+| GMU registers | GENERAL_7 written and read back |
+| RSC ucode | read back EAAAE5A0 |
+| PDC | programmed with cx.lvl 0x30000, mx.lvl 0x30010 |
+| SMMU | stage-1 tables, context bank programmed, translation on |
+| TCM windows | 0x3000 and 0x7000, 16 KB each, writes accepted |
+
+### Practical notes for the next session
+
+- The shim's probes now report through the cache partition and reset via PSCI, so a run
+  ends cleanly instead of halting on the red screen.
+- `ufs_read` addresses LUN 0 in 4 KB blocks (the log writer uses block 0x2e000 for cache
+  and works), and block 1 holds a valid GPT header ("EFI PART").
+- To reach partitions on other LUNs, the shim's UFS layer needs a LUN parameter.
 ## apollo port handoff (2026-10-29)
 
 **Hardware:** Redmi K30S Ultra `M2007J3SC`, codename `apollo`, SM8250 (Snapdragon 865),

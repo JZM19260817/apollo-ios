@@ -1,15 +1,13 @@
 /*
- * Settle the storage addressing before hunting the firmware again.
+ * Read the GPT the way the GPT describes itself.
  *
- * `ufs_read` is used with 4 KB blocks elsewhere (the log writer uses block 0x2e000 for
- * cache and works), and the shim's own GPT dump finds entries at block 2, so the GPT is
- * 4 KB aligned on this device. But reading `super`'s first block returns zeros, which
- * should not happen.
+ * The earlier parser assumed the partition entries start at block 2, which produced a
+ * table with 41 names and no `boot` even though `fastboot flash boot` works. The GPT
+ * header carries the truth: partition_entry_lba at offset 0x48, entry count at 0x50 and
+ * entry size at 0x54. Using those removes every assumption.
  *
- * The way to settle it is a landmark: the `boot` partition starts with "ANDROID!".
- * Parse the GPT, read the boot entry at the computed LBA, and report the first word
- * both ways - as a 4 KB block number and as a 512-byte sector number. The one that
- * returns 0x52444e41 ("ANDR") is the right interpretation.
+ * It then finds `boot`, and uses its first bytes - "ANDROID!" - as a landmark to settle
+ * whether ufs_read addresses 4 KB blocks or 512-byte sectors.
  */
 #include <stdint.h>
 #include "console.h"
@@ -46,9 +44,8 @@ report(const char *why, uint32_t a, uint32_t b, uint32_t c)
 	(void)ufs_write_log(buf, i);
 	con_str("GPU", why);
 
-	/* Reset rather than halt: a halted phone is a phone that cannot be reached. */
 	{
-		register uint64_t x0 __asm__("x0") = 0x84000009ull;	/* PSCI SYSTEM_RESET */
+		register uint64_t x0 __asm__("x0") = 0x84000009ull;
 
 		__asm__ volatile("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
 	}
@@ -57,125 +54,127 @@ report(const char *why, uint32_t a, uint32_t b, uint32_t c)
 	}
 }
 
-static int
-entry_is(const uint8_t *e, const char *name)
-{
-	unsigned i;
-
-	if (e[0] == 0 && e[1] == 0 && e[2] == 0) {
-		return 0;
-	}
-	for (i = 0; name[i]; i++) {
-		if (e[56 + i * 2] != (uint8_t)name[i] || e[57 + i * 2] != 0) {
-			return 0;
-		}
-	}
-	return e[56 + i * 2] == 0 && e[57 + i * 2] == 0;
-}
-
 static uint64_t
-first_lba(const uint8_t *e)
+rd64(const uint8_t *p)
 {
-	uint64_t f = 0;
+	uint64_t v = 0;
 	unsigned k;
 
 	for (k = 0; k < 8; k++) {
-		f |= (uint64_t)e[32 + k] << (8 * k);
+		v |= (uint64_t)p[k] << (8 * k);
 	}
-	return f;
+	return v;
 }
 
 void
 test_touch(void)
 {
+	uint64_t ent_lba;
+	uint32_t ent_count, ent_size;
 	uint32_t boot_lba = 0, super_lba = 0;
-	uint32_t v4k = 0, v512 = 0;
 
 	con_clear(0x00aa0000u);
-	con_str("GPU", "storage addressing probe");
+	con_str("GPU", "gpt self-described");
 
-	if (ufs_read(2u, 1u, blk) != 0) {
-		report("gpt read failed", 0, 0, 0);
+	if (ufs_read(1u, 1u, blk) != 0) {
+		report("hdr read failed", 0, 0, 0);
+	}
+	if (rd64(blk) != 0x5452415020494645ull) {	/* "EFI PART" */
+		report("bad gpt magic", (uint32_t)rd64(blk), 0, 0);
 	}
 
-	{
-		/* The table has 64 entries: blocks 2 and 3. */
-		unsigned blk_no, i;
+	ent_lba = rd64(blk + 0x48);
+	ent_count = *(uint32_t *)(blk + 0x50);
+	ent_size = *(uint32_t *)(blk + 0x54);
+	con_hex2("gpt", "ent_lba", (uint32_t)ent_lba, "count", ent_count);
+	con_hex2("gpt", "ent_size", ent_size, "rd", (uint32_t)rd64(blk));
 
-		for (blk_no = 0; blk_no < 8 && (!boot_lba || !super_lba);
-		    blk_no++) {
+	if (!ent_lba || !ent_count || ent_size < 128 || ent_size > 512) {
+		report("gpt fields bad", (uint32_t)ent_lba, ent_count, ent_size);
+	}
+
+	/* Walk the entries wherever the header says they are. */
+	{
+		uint32_t per_block = 4096u / ent_size;
+		uint32_t done = 0;
+
+		while (done < ent_count && (!boot_lba || !super_lba)) {
+			uint32_t in_block = ent_count - done;
+			uint32_t i;
 			const uint8_t *e;
 
-			if (ufs_read(2u + blk_no, 1u, blk) != 0) {
+			if (in_block > per_block) {
+				in_block = per_block;
+			}
+			if (ufs_read((uint32_t)ent_lba + (done / per_block), 1u,
+			    blk) != 0) {
 				break;
 			}
 			e = blk;
-			for (i = 0; i < 32; i++, e += 128) {
-				uint64_t lba = first_lba(e);
-
-				if (!boot_lba && entry_is(e, "boot")) {
-					boot_lba = (uint32_t)lba;
-				} else if (!super_lba && entry_is(e, "super")) {
-					super_lba = (uint32_t)lba;
-				}
-			}
-		}
-	}
-
-	/* Dump every name found, so the real spelling is visible. */
-	{
-		static char names[512];
-		unsigned n = 0, blk_no;
-
-		for (blk_no = 0; blk_no < 4 && n < 480; blk_no++) {
-			const uint8_t *e;
-			unsigned i;
-
-			if (ufs_read(2u + blk_no, 1u, blk) != 0) {
-				break;
-			}
-			e = blk;
-			for (i = 0; i < 32 && n < 480; i++, e += 128) {
+			for (i = 0; i < in_block; i++, e += ent_size) {
+				const char *name = (const char *)e + 56;
 				unsigned j;
+				int match_boot = 1, match_super = 1;
 
 				if (e[0] == 0 && e[1] == 0) {
 					continue;
 				}
-				for (j = 0; j < 12 && e[56 + j * 2]; j++) {
-					names[n++] = (char)e[56 + j * 2];
+				for (j = 0; j < 4; j++) {
+					if (name[j * 2] != "boot"[j] ||
+					    name[j * 2 + 1] != 0) {
+						match_boot = 0;
+					}
+					if (j < 5 && (name[j * 2] != "super"[j] ||
+					    name[j * 2 + 1] != 0)) {
+						match_super = 0;
+					}
 				}
-				names[n++] = ' ';
+				if (match_boot && name[8] == 0 &&
+				    name[9] == 0 && !boot_lba) {
+					boot_lba = (uint32_t)rd64(e + 32);
+				}
+				if (match_super && name[10] == 0 &&
+				    name[11] == 0 && !super_lba) {
+					super_lba = (uint32_t)rd64(e + 32);
+				}
 			}
+			done += in_block;
 		}
-		names[n++] = '\n';
-		(void)ufs_write_log(names, n);
 	}
 
-	con_hex2("gpt", "boot", boot_lba, "super", super_lba);
+	con_hex2("found", "boot", boot_lba, "super", super_lba);
 	if (!boot_lba) {
-			{
-		static char names[1024];
-		unsigned n = 0, blk_no;
+		/* Dump every name from the authoritative location, then reset. */
+		static char names[1200];
+		uint32_t per_block = 4096u / ent_size;
+		uint32_t done = 0;
+		unsigned n = 0;
 
-		for (blk_no = 0; blk_no < 6 && n < 960; blk_no++) {
+		while (done < ent_count && n < 1120) {
+			uint32_t in_block = ent_count - done;
+			uint32_t i;
 			const uint8_t *e;
-			unsigned i;
 
-			if (ufs_read(2u + blk_no, 1u, blk) != 0) {
+			if (in_block > per_block) {
+				in_block = per_block;
+			}
+			if (ufs_read((uint32_t)ent_lba + (done / per_block), 1u,
+			    blk) != 0) {
 				break;
 			}
 			e = blk;
-			for (i = 0; i < 32 && n < 960; i++, e += 128) {
+			for (i = 0; i < in_block && n < 1120; i++, e += ent_size) {
 				unsigned j;
 
 				if (e[0] == 0 && e[1] == 0) {
 					continue;
 				}
-				for (j = 0; j < 16 && e[56 + j * 2]; j++) {
+				for (j = 0; j < 20 && e[56 + j * 2]; j++) {
 					names[n++] = (char)e[56 + j * 2];
 				}
 				names[n++] = ' ';
 			}
+			done += in_block;
 		}
 		names[n++] = '\n';
 		(void)ufs_write_log(names, n);
@@ -189,19 +188,17 @@ test_touch(void)
 			__asm__ volatile("wfi");
 		}
 	}
-	}
 
-	/* As a 4 KB block number... */
-	if (ufs_read(boot_lba, 1u, blk) != 0) {
-		report("boot read failed", boot_lba, 0, 0);
-	}
-	v4k = *(uint32_t *)blk;
+	/* Landmark: the boot partition begins with "ANDROID!". */
+	{
+		uint32_t v4k = 0, v512 = 0;
 
-	/* ...and as a 512-byte sector number. */
-	if (ufs_read(boot_lba / 8u, 1u, blk) == 0) {
-		v512 = *(uint32_t *)blk;
+		if (ufs_read(boot_lba, 1u, blk) == 0) {
+			v4k = *(uint32_t *)blk;
+		}
+		if (ufs_read(boot_lba / 8u, 1u, blk) == 0) {
+			v512 = *(uint32_t *)blk;
+		}
+		report("boot w0 4k/512", v4k, v512, 0x52444e41u);
 	}
-
-	/* 0x52444e41 is "ANDR" in little-endian. */
-	report("boot w0 4k/512", v4k, v512, 0x52444e41u);
 }
